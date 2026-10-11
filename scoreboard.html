@@ -209,8 +209,9 @@ document.getElementById('fileStage').addEventListener('change', e=>{
 });
 
 function connectRelay(){
-  const addr = document.getElementById('relayAddrInput').value.trim();
+  const addr = document.getElementById('relayAddrInput').value.trim().replace(/^(wss?|https?):\/\//i, '').replace(/\/+$/, '');
   const sessionId = document.getElementById('sessionIdInput').value.trim() || 'default';
+  wsAttempt = 0;
   if(!stageTargets){ alert('Bitte zuerst eine Stage-JSON laden (für die Modi-Auswahl).'); return; }
   if(!addr){ setFbStatus(false, 'Bitte Relay-Adresse eingeben'); return; }
   currentRoom = sessionId;
@@ -223,14 +224,26 @@ function connectRelay(){
   openSocket(addr, sessionId);
 }
 
+function wsUrlCandidates(addr){
+  addr = addr.replace(/^(wss?|https?):\/\//i, '').replace(/\/+$/, '');
+  const host = addr.split(':')[0];
+  const isLocal = host==='localhost' || host==='127.0.0.1';
+  if(location.protocol!=='https:') return ['ws://'+addr];
+  return isLocal ? ['ws://'+addr, 'wss://'+addr] : ['wss://'+addr];
+}
+let wsAttempt = 0;
+
 function openSocket(addr, sessionId){
   clearTimeout(wsReconnectTimer);
   setFbStatus(null, 'Verbinde…');
-  try{ ws = new WebSocket('ws://' + addr); }
+  const cands = wsUrlCandidates(addr);
+  const url = cands[wsAttempt % cands.length];
+  let opened = false;
+  try{ ws = new WebSocket(url); }
   catch(err){ setFbStatus(false, 'Ungültige Adresse'); return; }
 
   ws.addEventListener('open', ()=>{
-    wsConnected = true;
+    opened = true; wsConnected = true;
     setFbStatus(true, 'Verbunden — "' + sessionId + '"');
     ws.send(JSON.stringify({ type:'join', room:sessionId }));
   });
@@ -255,11 +268,14 @@ function openSocket(addr, sessionId){
   });
 
   ws.addEventListener('close', ()=>{
+    const wasConnected = wsConnected;
     wsConnected = false;
-    setFbStatus(false, 'Verbindung verloren — versuche erneut…');
-    wsReconnectTimer = setTimeout(()=>openSocket(addr, sessionId), 2000);
+    if(!opened) wsAttempt++;   // nie verbunden -> nächster Versuch mit der anderen Variante (ws/wss)
+    setFbStatus(false, wasConnected ? 'Verbindung verloren — versuche erneut…'
+      : 'Keine Verbindung — läuft "node relay-server.js"? (Safari/https: einmal https://' + addr + ' öffnen und Zertifikat bestätigen)');
+    wsReconnectTimer = setTimeout(()=>openSocket(addr, sessionId), 2500);
   });
-  ws.addEventListener('error', ()=>{ setFbStatus(false, 'Verbindungsfehler'); });
+  ws.addEventListener('error', ()=>{});
 }
 
 window.addEventListener('load', ()=>{

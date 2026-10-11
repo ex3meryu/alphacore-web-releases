@@ -135,10 +135,12 @@
       </div>
       <div id="autoStatus" class="readout" style="margin-bottom:10px;">Automatische Kalibrierung läuft…</div>
       <div id="manualControls" style="display:none;">
-        <label class="field">Helligkeits-Schwelle: <span id="brightVal">200</span></label>
-        <input type="range" id="brightThresh" min="120" max="254" step="2" value="200">
-        <label class="field">Farbdominanz-Schwelle: <span id="domVal">35</span></label>
-        <input type="range" id="domThresh" min="5" max="120" step="5" value="35">
+        <label class="field">Mindest-Helligkeit: <span id="brightVal">150</span></label>
+        <input type="range" id="brightThresh" min="100" max="254" step="2" value="150">
+        <label class="field">Farbdominanz (z.B. Rot gegenüber Grün/Blau): <span id="domVal">45</span></label>
+        <input type="range" id="domThresh" min="5" max="120" step="5" value="45">
+        <label class="field">Änderung ggü. Hintergrund (nur Neues zählt): <span id="deltaVal">50</span></label>
+        <input type="range" id="deltaThresh" min="20" max="200" step="5" value="50">
       </div>
 
       <h2>5. Hardware-Belichtung (Kamera)</h2>
@@ -163,6 +165,7 @@
         <input type="text" id="sessionIdInput" value="default" style="width:100%; background:var(--panel-2); border:1px solid var(--border); color:var(--text); padding:7px 8px; border-radius:3px; font-family:'JetBrains Mono',monospace; font-size:13px; margin-bottom:10px;">
         <button class="action" onclick="connectRelay()">Verbinden</button>
         <div class="hint">Handy muss im selben WLAN sein wie der Laptop, auf dem der Relay-Server läuft.</div>
+        <div class="hint" id="certHint" style="display:none; color:var(--text); border:1px solid var(--accent); border-radius:4px; padding:8px 10px; margin-top:8px;"></div>
       </div>
       <div id="parMiniBox" style="display:none;">
         <div class="par-mini" id="parMini">–</div>
@@ -11311,9 +11314,6 @@ let calibrated = false;
 let H_screenToImage = null, H_imageToScreen = null;
 let laserColor = 'red';
 let exposureSoftMode = 'auto'; // 'auto' | 'manual'
-let autoBright = 200, autoDom = 35; // laufend per Perzentil-Schätzung aktualisiert
-let autoCalibratedOnce = false;
-let lastAutoCalibTime = 0;
 let lastLaserPresent = false;
 let stageData = null; // geparstes Stage-JSON (siehe buildExport() im Stage-Builder)
 let screenWcm = null, screenHcm = null;
@@ -11460,11 +11460,12 @@ let detector = new AR.Detector();
 
 document.getElementById('brightThresh').addEventListener('input', e=>document.getElementById('brightVal').textContent=e.target.value);
 document.getElementById('domThresh').addEventListener('input', e=>document.getElementById('domVal').textContent=e.target.value);
+document.getElementById('deltaThresh').addEventListener('input', e=>document.getElementById('deltaVal').textContent=e.target.value);
 function setColor(c){
   laserColor = c;
   document.getElementById('btnRed').classList.toggle('active', c==='red');
   document.getElementById('btnGreen').classList.toggle('active', c==='green');
-  autoCalibratedOnce = false; // Farbwechsel -> Auto-Werte neu einpendeln lassen
+  laserDet.reset(); lastLaserPresent = false; // Farbwechsel -> Hintergrund neu lernen
 }
 function setExposureSoftMode(mode){
   exposureSoftMode = mode;
@@ -11472,7 +11473,7 @@ function setExposureSoftMode(mode){
   document.getElementById('btnManual').classList.toggle('active', mode==='manual');
   document.getElementById('autoStatus').style.display = mode==='auto' ? 'block' : 'none';
   document.getElementById('manualControls').style.display = mode==='manual' ? 'block' : 'none';
-  if(mode==='auto') autoCalibratedOnce = false;
+  laserDet.reset(); lastLaserPresent = false;
 }
 
 /* ---------------- Kamera Start/Stop ---------------- */
@@ -11544,7 +11545,7 @@ function stopCamera(){
   overlay.style.display='none';
   document.getElementById('hud').style.display='none';
 }
-function recalibrate(){ calibrated=false; H_screenToImage=null; H_imageToScreen=null; }
+function recalibrate(){ calibrated=false; H_screenToImage=null; H_imageToScreen=null; laserDet.reset(); lastLaserPresent=false; }
 
 /* ---------------- Verarbeitungs-Loop ---------------- */
 function loop(){
@@ -11615,6 +11616,7 @@ function tryCalibrate(){
     const dstPts = [ [found.tl.x,found.tl.y], [found.tr.x,found.tr.y], [found.br.x,found.br.y], [found.bl.x,found.bl.y] ];
     H_screenToImage = computeHomographyFromPoints(srcPts, dstPts);
     H_imageToScreen = invert3x3(H_screenToImage);
+    calibFrameW = procCanvas.width;   // in dieser Auflösung wurden die Marker gefunden
     calibrated = true;
     document.getElementById('calibBox').innerHTML = 'Kalibrierung: <b style="color:var(--safe)">✓ OK</b>';
   }
@@ -11655,96 +11657,159 @@ function invert3x3(m){
   return [A/det,D/det,G/det, B/det,E/det,Hh/det, C/det,F/det,I/det];
 }
 
-/* ---------------- Laser-Erkennung pro Frame (Einzelbild, wie im Foto-Prototyp verifiziert) ---------------- */
-function findLargestComponent(mask, gridW, gridH){
-  const visited = new Uint8Array(gridW*gridH);
-  let bestCells=null, bestSize=0;
-  const stack=[];
-  for(let gy=0; gy<gridH; gy++) for(let gx=0; gx<gridW; gx++){
-    const idx=gy*gridW+gx;
-    if(!mask[idx]||visited[idx]) continue;
-    const cells=[]; stack.length=0; stack.push(idx); visited[idx]=1;
-    while(stack.length){
-      const cur=stack.pop(); cells.push(cur);
-      const cx=cur%gridW, cy=(cur/gridW)|0;
-      for(const [nx,ny] of [[cx-1,cy],[cx+1,cy],[cx,cy-1],[cx,cy+1]]){
-        if(nx<0||nx>=gridW||ny<0||ny>=gridH) continue;
-        const nIdx=ny*gridW+nx;
-        if(mask[nIdx] && !visited[nIdx]){ visited[nIdx]=1; stack.push(nIdx); }
+/* ---------------- Laser-Erkennung: nur NEUE, helle, farbige, runde Punkte zählen ----------------
+   Statt jedes Bild einzeln nach "rot & hell" zu durchsuchen (meldet jedes ruhende rote/orange Objekt
+   im Bild als Laser), wird ein Hintergrundmodell gelernt. Ein Pixel ist nur dann Laser-Kandidat, wenn er
+   (1) deutlich heller ist als sein gelernter Hintergrund, (2) hell genug ist, (3) farblich zur Laserfarbe
+   dominiert. Danach muss der Fleck klein, kompakt/rund sein und innerhalb der kalibrierten Projektion liegen.
+   Bewegt sich die Kamera oder ändert sich die Belichtung (viele Pixel ändern sich gleichzeitig), wird
+   nichts gemeldet, sondern der Hintergrund neu gelernt. */
+const LD_WARMUP_FRAMES = 12;
+
+class LaserDetector {
+  constructor(){ this.reset(); }
+  reset(){
+    this.bg = null; this.key = ''; this.warmup = 0; this.unrest = 0;
+    this.noiseHist = new Uint32Array(256);
+    this.autoDelta = 60;
+  }
+  // o: { color:'red'|'green', brightMin, domMin, deltaMin (null = automatisch), inRegion(x,y) }
+  process(data, w, h, o){
+    const n = w*h, red = o.color==='red', ch = red ? 0 : 1;
+    const key = w+'x'+h+'|'+o.color;
+    if(!this.bg || this.key!==key){
+      this.bg = new Float32Array(n);
+      for(let i=0;i<n;i++) this.bg[i] = data[i*4+ch];
+      this.key = key; this.warmup = 0; this.unrest = 0; this.noiseHist.fill(0);
+      return { state:'learning', blob:null };
+    }
+    const bg = this.bg, warming = this.warmup < LD_WARMUP_FRAMES;
+    const deltaMin = (o.deltaMin!=null) ? o.deltaMin : this.autoDelta;
+    const mask = new Uint8Array(n);
+    let changed = 0, cand = 0;
+
+    for(let i=0;i<n;i++){
+      const p = i*4, t = data[p+ch], b0 = bg[i], d = t-b0, ad = d<0 ? -d : d;
+      if(ad>40) changed++;
+      if(warming){
+        this.noiseHist[ad>255 ? 255 : (ad|0)]++;
+        bg[i] = b0 + 0.1*d;
+      } else {
+        let isCand = false;
+        if(d>=deltaMin && t>=o.brightMin){
+          const r=data[p], g=data[p+1], b=data[p+2];
+          const others = red ? (g>b?g:b) : (r>b?r:b);
+          if(t-others>=o.domMin){ mask[i]=1; cand++; isCand = true; }
+        }
+        // Hintergrund nachführen: Kandidaten nie einlernen; heller werden langsam, dunkler werden schnell
+        if(!isCand) bg[i] = b0 + (d<0 ? 0.3 : 0.04)*d;
       }
     }
-    if(cells.length>bestSize){ bestSize=cells.length; bestCells=cells; }
+
+    // Viele Pixel ändern sich auf einmal -> Kamera bewegt / Belichtung / Bildinhalt gewechselt
+    if(changed > n*0.01){
+      for(let i=0;i<n;i++) bg[i] = data[i*4+ch];
+      this.warmup = 0; this.noiseHist.fill(0); this.unrest++;
+      return { state:'unrest', blob:null, unrest:this.unrest };
+    }
+    this.unrest = 0;
+
+    if(warming){
+      this.warmup++;
+      if(this.warmup>=LD_WARMUP_FRAMES){
+        let c = 0; const total = n*LD_WARMUP_FRAMES, target = total*0.999; let p999 = 0;
+        for(let v=0; v<256; v++){ c += this.noiseHist[v]; if(c>=target){ p999 = v; break; } }
+        this.autoDelta = Math.max(45, Math.min(140, p999*3 + 25));
+      }
+      return { state:'learning', blob:null };
+    }
+    if(cand===0) return { state:'idle', blob:null };
+    const blob = this._findBlob(mask, w, h, o);
+    return { state: blob ? 'laser' : 'idle', blob };
   }
-  return { cells:bestCells, size:bestSize };
+
+  _findBlob(mask, w, h, o){
+    const sc = w/640, minSize = Math.max(3, Math.round(3*sc*sc)), maxSize = Math.round(300*sc*sc), maxDim = 30*sc;
+    const visited = new Uint8Array(w*h), stack = [];
+    let best = null;
+    for(let s=0; s<w*h; s++){
+      if(!mask[s] || visited[s]) continue;
+      let size=0, sx=0, sy=0, x0=1e9, x1=-1, y0=1e9, y1=-1;
+      stack.length = 0; stack.push(s); visited[s] = 1;
+      while(stack.length){
+        const cur = stack.pop(), cx = cur % w, cy = (cur/w)|0;
+        size++; sx += cx; sy += cy;
+        if(cx<x0) x0=cx; if(cx>x1) x1=cx; if(cy<y0) y0=cy; if(cy>y1) y1=cy;
+        if(cx>0   && mask[cur-1] && !visited[cur-1]){ visited[cur-1]=1; stack.push(cur-1); }
+        if(cx<w-1 && mask[cur+1] && !visited[cur+1]){ visited[cur+1]=1; stack.push(cur+1); }
+        if(cy>0   && mask[cur-w] && !visited[cur-w]){ visited[cur-w]=1; stack.push(cur-w); }
+        if(cy<h-1 && mask[cur+w] && !visited[cur+w]){ visited[cur+w]=1; stack.push(cur+w); }
+      }
+      const bw = x1-x0+1, bh = y1-y0+1;
+      if(size<minSize || size>maxSize || bw>maxDim || bh>maxDim) continue;   // zu klein/zu groß
+      if(size/(bw*bh) < 0.35) continue;                                       // nicht kompakt
+      if(Math.max(bw,bh)/Math.min(bw,bh) > 2.5) continue;                     // länglich (z.B. verschobene Kante)
+      const x = sx/size, y = sy/size;
+      if(o.inRegion && !o.inRegion(x,y)) continue;                            // außerhalb der Projektion
+      if(!best || size>best.size) best = { x, y, size };
+    }
+    return best;
+  }
 }
 
-function percentileFromHist(hist, total, pct){
-  const targetCount = total*pct;
-  let cum = 0;
-  for(let v=0; v<256; v++){ cum += hist[v]; if(cum>=targetCount) return v; }
-  return 255;
-}
+const laserDet = new LaserDetector();
+let calibFrameW = 1280;     // Bildbreite, in der die Kalibrierung berechnet wurde (Laser-Erkennung läuft in kleinerer Auflösung!)
+let lastHitLabel = '', lastHitAt = 0;
 
-function autoCalibrateExposure(data, w, h){
-  // Einmaliger Durchgang: Histogramm von Ziel-Kanal und Farbdominanz aufbauen (kein Sortieren nötig)
-  const brightHist = new Uint32Array(256), domHist = new Uint32Array(256);
-  const n = w*h;
-  for(let i=0;i<n;i++){
-    const px=i*4;
-    const r=data[px], g=data[px+1], b=data[px+2];
-    const target = laserColor==='red' ? r : g;
-    const others = laserColor==='red' ? Math.max(g,b) : Math.max(r,b);
-    brightHist[target]++;
-    domHist[Math.max(0, Math.min(255, target-others))]++;
-  }
-  // 99.9%/99.5%-Perzentil = die hellsten/farblich dominantesten Ausreißer im Bild (typischerweise der Laser)
-  const brightP = percentileFromHist(brightHist, n, 0.999);
-  const domP = percentileFromHist(domHist, n, 0.995);
-  autoBright = Math.max(150, Math.min(250, brightP - 4));
-  autoDom = Math.max(15, Math.min(100, domP - 3));
-  autoCalibratedOnce = true;
-  const statusEl = document.getElementById('autoStatus');
-  statusEl.textContent = `Automatisch: Helligkeit ${autoBright.toFixed(0)} · Dominanz ${autoDom.toFixed(0)} (live aktualisiert)`;
+// Liegt der Punkt (Koordinaten des aktuellen Frames) innerhalb der kalibrierten Projektion?
+function inScreenRegion(px, py){
+  if(!H_imageToScreen) return true;
+  const s = calibFrameW / procCanvas.width;
+  const [sx, sy] = applyHomography(H_imageToScreen, px*s, py*s);
+  return sx>=-0.03 && sx<=1.03 && sy>=-0.03 && sy<=1.03;
 }
 
 function runLaserFrame(){
   const w=procCanvas.width, h=procCanvas.height;
   const data = pctx.getImageData(0,0,w,h).data;
-
-  let brightThresh, domThresh;
-  if(exposureSoftMode==='auto'){
-    const now = performance.now();
-    if(!autoCalibratedOnce || now-lastAutoCalibTime>600){ // ca. alle 600ms neu schätzen, spart CPU
-      autoCalibrateExposure(data, w, h);
-      lastAutoCalibTime = now;
-    }
-    brightThresh = autoBright; domThresh = autoDom;
-  } else {
-    brightThresh = parseFloat(document.getElementById('brightThresh').value);
-    domThresh = parseFloat(document.getElementById('domThresh').value);
-  }
-
-  const mask = new Uint8Array(w*h);
-  for(let i=0;i<w*h;i++){
-    const px=i*4;
-    const r=data[px], g=data[px+1], b=data[px+2];
-    const target = laserColor==='red' ? r : g;
-    const others = laserColor==='red' ? Math.max(g,b) : Math.max(r,b);
-    if(target>brightThresh && (target-others)>domThresh) mask[i]=1;
-  }
-
-  const { cells, size } = findLargestComponent(mask, w, h);
+  const manual = exposureSoftMode==='manual';
+  const opts = {
+    color: laserColor,
+    brightMin: manual ? parseFloat(document.getElementById('brightThresh').value) : 150,
+    domMin:    manual ? parseFloat(document.getElementById('domThresh').value)    : 45,
+    deltaMin:  manual ? parseFloat(document.getElementById('deltaThresh').value)  : null,
+    inRegion: inScreenRegion
+  };
+  const res = laserDet.process(data, w, h, opts);
   const laserBox = document.getElementById('laserBox');
 
-  if(cells && size>=3){
-    let sx=0, sy=0;
-    for(const idx of cells){ sx+=idx%w; sy+=(idx/w)|0; }
-    const px = sx/cells.length, py = sy/cells.length;
-    const [normX, normY] = applyHomography(H_imageToScreen, px, py);
+  if(!manual){
+    document.getElementById('autoStatus').textContent =
+      (res.state==='learning' || res.state==='unrest')
+        ? 'Hintergrund wird gelernt… (Kamera ruhig halten)'
+        : `Automatisch: Änderung ≥ ${laserDet.autoDelta.toFixed(0)} · Helligkeit ≥ 150 · Dominanz ≥ 45`;
+  }
+
+  if(res.state==='unrest'){
+    // Kamera wurde bewegt / Belichtung oder Bildinhalt hat sich stark verändert -> Zuordnung ist evtl. verschoben
+    lastLaserPresent = false;
+    laserBox.innerHTML = 'Laser: <b>Bild unruhig…</b>';
+    recalibrate();
+    document.getElementById('calibBox').innerHTML = 'Kalibrierung: <b>neu (Bild hat sich verändert)</b>';
+    return;
+  }
+  if(res.state==='learning'){
+    lastLaserPresent = false;
+    laserBox.innerHTML = 'Laser: <b>lernt Hintergrund…</b>';
+    return;
+  }
+
+  if(res.blob){
+    const s = calibFrameW / w;   // Kalibrierung gilt für die größere Kalibrier-Auflösung -> Pixel umrechnen
+    const [normX, normY] = applyHomography(H_imageToScreen, res.blob.x*s, res.blob.y*s);
 
     octx.strokeStyle = '#fff'; octx.lineWidth=2;
-    octx.beginPath(); octx.arc(px,py,10,0,2*Math.PI); octx.stroke();
-
+    octx.beginPath(); octx.arc(res.blob.x, res.blob.y, 10, 0, 2*Math.PI); octx.stroke();
     laserBox.innerHTML = `Laser: <b>x=${normX.toFixed(2)} y=${normY.toFixed(2)}</b>`;
 
     if(!lastLaserPresent){ // neuer "Schuss" (Punkt war vorher nicht sichtbar)
@@ -11752,7 +11817,8 @@ function runLaserFrame(){
     }
     lastLaserPresent = true;
   } else {
-    laserBox.innerHTML = `Laser: <b>–</b>`;
+    laserBox.innerHTML = (lastHitLabel && performance.now()-lastHitAt<1500)
+      ? `Laser: <b>${lastHitLabel}</b>` : `Laser: <b>–</b>`;
     lastLaserPresent = false;
   }
 }
@@ -11874,27 +11940,43 @@ function setFbStatus(ok, text){
 }
 
 function connectRelay(){
-  const addr = document.getElementById('relayAddrInput').value.trim();
+  const addr = document.getElementById('relayAddrInput').value.trim().replace(/^(wss?|https?):\/\//i, '').replace(/\/+$/, '');
   const sessionId = document.getElementById('sessionIdInput').value.trim() || 'default';
   if(!addr){ setFbStatus(false, 'Bitte Relay-Adresse eingeben'); return; }
+  document.getElementById('relayAddrInput').value = addr;
+  wsAttempt = 0;
   currentRoom = sessionId;
   localStorage.setItem('bt_relayAddr', addr);
   localStorage.setItem('bt_sessionId', sessionId);
   openSocket(addr, sessionId);
 }
 
+// Welche Adressen (ws:// / wss://) probiert werden: Seiten von GitHub Pages laufen über https und dürfen
+// zu anderen Geräten nur verschlüsselt (wss://) verbinden. Für localhost erlauben die meisten Browser ws://.
+function wsUrlCandidates(addr){
+  addr = addr.replace(/^(wss?|https?):\/\//i, '').replace(/\/+$/, '');
+  const host = addr.split(':')[0];
+  const isLocal = host==='localhost' || host==='127.0.0.1';
+  if(location.protocol!=='https:') return ['ws://'+addr];
+  return isLocal ? ['ws://'+addr, 'wss://'+addr] : ['wss://'+addr];
+}
+let wsAttempt = 0;
+
 function openSocket(addr, sessionId){
   clearTimeout(wsReconnectTimer);
   setFbStatus(null, 'Verbinde…');
+  const cands = wsUrlCandidates(addr);
+  const url = cands[wsAttempt % cands.length];
+  let opened = false;
   try{
-    ws = new WebSocket('ws://' + addr);
+    ws = new WebSocket(url);
   }catch(err){
     setFbStatus(false, 'Ungültige Adresse');
     return;
   }
 
   ws.addEventListener('open', ()=>{
-    wsConnected = true;
+    opened = true; wsConnected = true;
     setFbStatus(true, 'Verbunden — Session "' + sessionId + '"');
     document.getElementById('fbConfigBox').style.display = 'none';
     document.getElementById('parMiniBox').style.display = 'block';
@@ -11916,13 +11998,29 @@ function openSocket(addr, sessionId){
   });
 
   ws.addEventListener('close', ()=>{
+    const wasConnected = wsConnected;
     wsConnected = false;
-    setFbStatus(false, 'Verbindung verloren — versuche erneut…');
-    wsReconnectTimer = setTimeout(()=>openSocket(addr, sessionId), 2000);
+    if(!opened) wsAttempt++;     // nie verbunden -> beim nächsten Versuch die andere Variante (ws/wss) probieren
+    if(wasConnected){
+      setFbStatus(false, 'Verbindung verloren — versuche erneut…');
+    } else {
+      // Nie verbunden: häufigster Grund bei https-Seiten ist das noch nicht bestätigte Zertifikat des Relays
+      setFbStatus(false, 'Keine Verbindung — Zertifikat bestätigt? Relay gestartet? Gleiches WLAN?');
+      showCertHint(addr);
+    }
+    wsReconnectTimer = setTimeout(()=>openSocket(addr, sessionId), 2500);
   });
-  ws.addEventListener('error', ()=>{
-    setFbStatus(false, 'Verbindungsfehler');
-  });
+  ws.addEventListener('error', ()=>{});
+}
+
+// Link zum einmaligen Bestätigen des Relay-Zertifikats im Handy-Browser
+function showCertHint(addr){
+  const clean = addr.replace(/^(wss?|https?):\/\//i, '').replace(/\/+$/, '');
+  const host = clean.split(':')[0];
+  const box = document.getElementById('certHint');
+  if(!box || host==='localhost' || host==='127.0.0.1' || location.protocol!=='https:') return;
+  box.style.display = 'block';
+  box.innerHTML = 'Einmalig nötig: <a href="https://'+clean+'" target="_blank" rel="noopener" style="color:var(--accent)">https://'+clean+'</a> öffnen, Zertifikat-Warnung bestätigen ("Erweitert" → "Weiter"), dann hierher zurückkehren — die App verbindet sich automatisch.';
 }
 
 function runLocalCountdown(stringStartTs){
@@ -11980,6 +12078,7 @@ function registerHit(normX, normY){
   const laserBox = document.getElementById('laserBox');
   if(laserBox){
     const label = result ? `${result.zone}${result.score?' ('+result.score+')':''}` : 'kein Target';
+    lastHitLabel = label; lastHitAt = performance.now();
     laserBox.innerHTML = `Laser: <b>${label}</b>`;
   }
   if(wsConnected && ws){
