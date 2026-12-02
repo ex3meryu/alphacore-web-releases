@@ -11545,7 +11545,7 @@ function stopCamera(){
   overlay.style.display='none';
   document.getElementById('hud').style.display='none';
 }
-function recalibrate(){ calibrated=false; H_screenToImage=null; H_imageToScreen=null; laserDet.reset(); lastLaserPresent=false; }
+function recalibrate(){ calibrated=false; H_screenToImage=null; H_imageToScreen=null; laserDet.reset(); lastLaserPresent=false; markerMem={}; calibPts=null; }
 
 /* ---------------- Verarbeitungs-Loop ---------------- */
 function loop(){
@@ -11589,25 +11589,47 @@ AR.Detector.prototype.detectRelaxed = function(image, minSizeFrac, minLength){
   return this.findMarkers(this.grey, this.candidates, 49);
 };
 
-const idToKey = {0:'tl', 15:'tr', 60:'br', 1012:'bl'};
+const idToKey = {645:'tl', 15:'tr', 60:'br', 1012:'bl'};
+// Marker werden nicht in jedem Einzelbild alle 4 erkannt (Flimmern, Unschärfe). Deshalb merkt sich die
+// Kalibrierung jede Ecke für MARKER_MEM_MS und kalibriert, sobald alle 4 innerhalb dieser Zeit gesehen wurden.
+const MARKER_MEM_MS = 2500;
+let markerMem = {}, calibPts = null, lastVerifyAt = 0, verifyCanvas = null;
 function tryCalibrate(){
   const imageData = pctx.getImageData(0,0,procCanvas.width, procCanvas.height);
   const markers = detector.detectRelaxed(imageData, 0.025, 6);
   const found = { tl:null, tr:null, br:null, bl:null };
+  const nowMs = performance.now();
   markers.forEach(m=>{
-    const key = idToKey[m.id]; if(!key) return;
+    const key = idToKey[m.id];
     let sx=0, sy=0; m.corners.forEach(p=>{sx+=p.x; sy+=p.y;});
-    found[key] = { x:sx/4, y:sy/4 };
+    if(!key){
+      // Diagnose: fremde/falsch gelesene ID rot markieren und die gelesene Nummer anzeigen
+      octx.strokeStyle = '#ff3030'; octx.lineWidth=2; octx.beginPath();
+      m.corners.forEach((p,i)=> i===0?octx.moveTo(p.x,p.y):octx.lineTo(p.x,p.y));
+      octx.closePath(); octx.stroke();
+      octx.fillStyle = '#ff3030'; octx.font = 'bold 18px sans-serif';
+      octx.fillText('ID '+m.id+' ?', sx/4-20, sy/4);
+      return;
+    }
+    markerMem[key] = { x:sx/4, y:sy/4, t:nowMs };
+    octx.fillStyle = '#e8873a'; octx.font = 'bold 16px sans-serif';
+    octx.fillText(key.toUpperCase(), sx/4-10, sy/4+5);
     // visuelles Feedback
     octx.strokeStyle = '#e8873a'; octx.lineWidth=2;
     octx.beginPath();
     m.corners.forEach((p,i)=> i===0?octx.moveTo(p.x,p.y):octx.lineTo(p.x,p.y));
     octx.closePath(); octx.stroke();
   });
+  Object.keys(found).forEach(k=>{
+    const mm = markerMem[k];
+    if(mm && nowMs-mm.t <= MARKER_MEM_MS) found[k] = { x:mm.x, y:mm.y };
+    else { delete markerMem[k]; }
+  });
   const foundCount = Object.values(found).filter(Boolean).length;
   document.getElementById('calibBox').innerHTML = `Kalibrierung: <b>${foundCount}/4 Marker</b>`;
 
   if(foundCount===4){
+    calibPts = { tl:found.tl, tr:found.tr, br:found.br, bl:found.bl };
     // Falls eine Stage geladen ist, kennen wir die EXAKTE Bildschirm-Position der Marker
     // (aus computeCalibFractions() im Stage-Builder). Ohne Stage: Fallback auf (0,0)-(1,1),
     // z.B. beim Testen mit dem eigenständigen screen-calibration.html-Muster.
@@ -11707,7 +11729,7 @@ class LaserDetector {
     }
 
     // Viele Pixel ändern sich auf einmal -> Kamera bewegt / Belichtung / Bildinhalt gewechselt
-    if(changed > n*0.01){
+    if(changed > n*0.03){
       for(let i=0;i<n;i++) bg[i] = data[i*4+ch];
       this.warmup = 0; this.noiseHist.fill(0); this.unrest++;
       return { state:'unrest', blob:null, unrest:this.unrest };
@@ -11769,6 +11791,29 @@ function inScreenRegion(px, py){
   return sx>=-0.03 && sx<=1.03 && sy>=-0.03 && sy<=1.03;
 }
 
+// Prüft bei "Bild unruhig", ob die Kamera wirklich bewegt wurde: Marker im Kalibrier-Format neu suchen und
+// mit den gespeicherten Positionen vergleichen. Nicht sichtbare Marker zählen NICHT als Bewegung.
+function verifyCalibration(){
+  if(!calibPts) return 'ok';
+  const now = performance.now();
+  if(now-lastVerifyAt < 500) return 'ok';
+  lastVerifyAt = now;
+  const W = calibFrameW, Hh = Math.round(video.videoHeight * W / video.videoWidth);
+  if(!verifyCanvas) verifyCanvas = document.createElement('canvas');
+  verifyCanvas.width = W; verifyCanvas.height = Hh;
+  const vctx = verifyCanvas.getContext('2d', {willReadFrequently:true});
+  vctx.drawImage(video, 0, 0, W, Hh);
+  const ms = detector.detectRelaxed(vctx.getImageData(0,0,W,Hh), 0.025, 6);
+  const tol = W*0.015;
+  let moved = 0;
+  ms.forEach(m=>{
+    const k = idToKey[m.id]; if(!k || !calibPts[k]) return;
+    let sx=0, sy=0; m.corners.forEach(p=>{sx+=p.x; sy+=p.y;});
+    if(Math.hypot(sx/4-calibPts[k].x, sy/4-calibPts[k].y) > tol) moved++;
+  });
+  return moved>0 ? 'moved' : 'ok';
+}
+
 function runLaserFrame(){
   const w=procCanvas.width, h=procCanvas.height;
   const data = pctx.getImageData(0,0,w,h).data;
@@ -11791,11 +11836,14 @@ function runLaserFrame(){
   }
 
   if(res.state==='unrest'){
-    // Kamera wurde bewegt / Belichtung oder Bildinhalt hat sich stark verändert -> Zuordnung ist evtl. verschoben
+    // Bild hat sich stark verändert (Belichtung, Flimmern, Bildinhalt - oder Kamera wurde bewegt).
+    // Nur bei einer echten Verschiebung der Marker wird neu kalibriert, sonst bleibt die Kalibrierung gültig.
     lastLaserPresent = false;
     laserBox.innerHTML = 'Laser: <b>Bild unruhig…</b>';
-    recalibrate();
-    document.getElementById('calibBox').innerHTML = 'Kalibrierung: <b>neu (Bild hat sich verändert)</b>';
+    if(verifyCalibration()==='moved'){
+      recalibrate();
+      document.getElementById('calibBox').innerHTML = 'Kalibrierung: <b>neu (Kamera wurde bewegt)</b>';
+    }
     return;
   }
   if(res.state==='learning'){
