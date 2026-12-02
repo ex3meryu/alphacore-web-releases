@@ -11589,7 +11589,7 @@ AR.Detector.prototype.detectRelaxed = function(image, minSizeFrac, minLength){
   return this.findMarkers(this.grey, this.candidates, 49);
 };
 
-const idToKey = {0:'tl', 1:'tr', 2:'br', 3:'bl'};
+const idToKey = {0:'tl', 15:'tr', 60:'br', 1012:'bl'};
 function tryCalibrate(){
   const imageData = pctx.getImageData(0,0,procCanvas.width, procCanvas.height);
   const markers = detector.detectRelaxed(imageData, 0.025, 6);
@@ -11927,6 +11927,14 @@ function hitTestStage(normX, normY){
    und schickt sie per WebSocket an den lokalen Relay-Server; die Tabelle/
    Modi-Auswahl läuft auf dem Scoreboard, siehe scoreboard.html)
 ========================================================================== */
+// Uhr-Angleichung: Der Relay schickt seine Uhrzeit mit. Alle Zeitstempel (Start, Treffer) stammen von ihm.
+// Weicht die Uhr dieses Geräts ab (z.B. Handy vs. Desktop), würden Timer sonst falsch laufen.
+let clockOffset = 0;
+function serverNow(){ return Date.now() + clockOffset; }
+// Wird diese Seite vom Relay selbst ausgeliefert (http://localhost:8787/... bzw. https://<IP>:8787/...), ist die
+// Relay-Adresse gleich der Seitenadresse. Von GitHub Pages geladen (github.io) fragen neuere Chrome/Edge-Versionen
+// bei jeder Verbindung ins lokale Netz nach einer Erlaubnis oder blockieren sie.
+function servedByRelay(){ return /^https?:$/.test(location.protocol) && !/github\.io$/i.test(location.hostname); }
 let ws = null;
 let wsConnected = false;
 let wsReconnectTimer = null;
@@ -11986,6 +11994,7 @@ function openSocket(addr, sessionId){
   ws.addEventListener('message', ev=>{
     let msg;
     try{ msg = JSON.parse(ev.data); }catch(e){ return; }
+    if(typeof msg.serverNow==='number') clockOffset = msg.serverNow - Date.now();
     if(msg.type==='sync' || msg.type==='state'){
       const state = msg.type==='sync' ? msg.state : msg;
       if(!state) return;
@@ -12020,7 +12029,11 @@ function showCertHint(addr){
   const box = document.getElementById('certHint');
   if(!box || host==='localhost' || host==='127.0.0.1' || location.protocol!=='https:') return;
   box.style.display = 'block';
-  box.innerHTML = 'Einmalig nötig: <a href="https://'+clean+'" target="_blank" rel="noopener" style="color:var(--accent)">https://'+clean+'</a> öffnen, Zertifikat-Warnung bestätigen ("Erweitert" → "Weiter"), dann hierher zurückkehren — die App verbindet sich automatisch.';
+  const direct = 'https://' + clean + '/live-camera-app.html';
+  box.innerHTML = servedByRelay()
+    ? 'Keine Verbindung. Läuft <code>node relay-server.js</code> noch (Fenster offen)? Handy im selben WLAN, mobile Daten aus?'
+    : '<b>Empfohlen:</b> App direkt vom Relay öffnen: <a href="'+direct+'" style="color:var(--accent)">'+direct+'</a> (einmal die Zertifikat-Warnung bestätigen: "Erweitert" → "Weiter"). ' +
+      'Von GitHub geladen fragen neuere Chrome-Versionen nach einer Erlaubnis für das lokale Netz oder blockieren die Verbindung.';
 }
 
 function runLocalCountdown(stringStartTs){
@@ -12028,7 +12041,7 @@ function runLocalCountdown(stringStartTs){
   const parMini = document.getElementById('parMini');
   parMini.classList.add('running');
   localCountdownInterval = setInterval(()=>{
-    const elapsed = (Date.now()-stringStartTs)/1000;
+    const elapsed = (serverNow()-stringStartTs)/1000;
     const remaining = Math.max(0, syncedParTimeSec-elapsed);
     parMini.textContent = remaining.toFixed(1);
     if(remaining<=0){
@@ -12062,7 +12075,7 @@ function playBeep(){
 
 // Beim Laden gespeicherte Relay-Adresse automatisch übernehmen
 window.addEventListener('load', ()=>{
-  const savedAddr = localStorage.getItem('bt_relayAddr');
+  const savedAddr = servedByRelay() ? location.host : localStorage.getItem('bt_relayAddr');   // vom Relay geladen -> Adresse ist bekannt
   const savedSession = localStorage.getItem('bt_sessionId');
   if(savedAddr){
     document.getElementById('relayAddrInput').value = savedAddr;

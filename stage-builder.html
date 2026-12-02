@@ -2712,7 +2712,7 @@ function render(){
 const CALIB_MARGIN_FRAC = 0.02;   // Abstand vom Stage-Rand
 const CALIB_MARKER_FRAC = 0.10;   // Markergröße (inkl. weißer Ruhezone)
 const ARUCO_ROW_TABLE = [[1,0,0,0,0],[1,0,1,1,1],[0,1,0,0,1],[0,1,1,1,0]];
-const CALIB_CORNER_ID = { tl:0, tr:1, br:2, bl:3 };
+const CALIB_CORNER_ID = { tl:0, tr:15, br:60, bl:1012 };  // grobe Muster, paarweise >= 8 von 25 Zellen verschieden (vorher IDs 0-3: nur 3)
 
 function idToRows(id){
   let tmp = id; const rows = [];
