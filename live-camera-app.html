@@ -11589,7 +11589,7 @@ AR.Detector.prototype.detectRelaxed = function(image, minSizeFrac, minLength){
   return this.findMarkers(this.grey, this.candidates, 49);
 };
 
-const idToKey = {645:'tl', 15:'tr', 60:'br', 1012:'bl'};
+let idToKey = {325:'tl', 15:'tr', 60:'br', 1012:'bl'};  // wird durch calibrationMarkerIds der geladenen Stage überschrieben
 // Marker werden nicht in jedem Einzelbild alle 4 erkannt (Flimmern, Unschärfe). Deshalb merkt sich die
 // Kalibrierung jede Ecke für MARKER_MEM_MS und kalibriert, sobald alle 4 innerhalb dieser Zeit gesehen wurden.
 const MARKER_MEM_MS = 2500;
@@ -11884,6 +11884,10 @@ document.getElementById('fileStage').addEventListener('change', e=>{
 
 function applyStageData(parsed){
   stageData = parsed;
+  if(parsed.calibrationMarkerIds){   // Marker-IDs kommen aus der Stage -> Stage-Builder und Kamera-App können nicht mehr auseinanderlaufen
+    const m = {}; Object.keys(parsed.calibrationMarkerIds).forEach(k=>{ m[parsed.calibrationMarkerIds[k]] = k; });
+    idToKey = m;
+  }
   const diagCm = stageData.stage.screenDiagonalInch * 2.54;
   const aspect = stageData.stage.aspectRatio;
   screenHcm = diagCm / Math.sqrt(aspect*aspect+1);

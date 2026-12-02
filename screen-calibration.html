@@ -1215,7 +1215,7 @@ function resetStatus(){
    aus der js-aruco Bibliothek (Zeile: id <<=1; id|=bits[i][1]; id<<=1; id|=bits[i][3];)
 ------------------------------------------------------------------------- */
 const ARUCO_ROW_TABLE = [[1,0,0,0,0],[1,0,1,1,1],[0,1,0,0,1],[0,1,1,1,0]];
-const CORNER_ID = { tl:645, tr:15, br:60, bl:1012 };
+const CORNER_ID = { tl:325, tr:15, br:60, bl:1012 };
 const CORNER_COLOR = { tl:'#e8873a', tr:'#6fcf7b', br:'#5b9bd5', bl:'#d9534f' };
 
 function idToRows(id){
@@ -1263,7 +1263,7 @@ function runDetection(){
   const imageData = ctx.getImageData(0,0,w,h);
   const markers = getDetector().detect(imageData);
 
-  const idToKey = {645:'tl', 15:'tr', 60:'br', 1012:'bl'};
+  const idToKey = {325:'tl', 15:'tr', 60:'br', 1012:'bl'};
   detectedCorners = { tl:null, tr:null, br:null, bl:null };
 
   markers.forEach(m=>{

@@ -158,7 +158,7 @@
       <button class="block primary" onclick="enterFullscreen()">▶ Präsentation (Beamer)</button>
       <div class="toggle-row">
         <input type="checkbox" id="showMarkers" checked onchange="toggleMarkers()">
-        <label for="showMarkers" style="margin:0; font-family:'Inter',sans-serif; font-size:12.5px; color:var(--text);">ArUco-Kalibrierungsmarker anzeigen <span style="font-family:'JetBrains Mono',monospace; font-size:10px; color:var(--muted);">(IDs: TL 645 · TR 15 · BR 60 · BL 1012)</span></label>
+        <label for="showMarkers" style="margin:0; font-family:'Inter',sans-serif; font-size:12.5px; color:var(--text);">ArUco-Kalibrierungsmarker anzeigen <span style="font-family:'JetBrains Mono',monospace; font-size:10px; color:var(--muted);">(IDs: TL 325 · TR 15 · BR 60 · BL 1012)</span></label>
       </div>
     </div>
 
@@ -2712,7 +2712,7 @@ function render(){
 const CALIB_MARGIN_FRAC = 0.02;   // Abstand vom Stage-Rand
 const CALIB_MARKER_FRAC = 0.10;   // Markergröße (inkl. weißer Ruhezone)
 const ARUCO_ROW_TABLE = [[1,0,0,0,0],[1,0,1,1,1],[0,1,0,0,1],[0,1,1,1,0]];
-const CALIB_CORNER_ID = { tl:645, tr:15, br:60, bl:1012 };  // grobe Muster, paarweise >= 8 von 25 Zellen verschieden (vorher IDs 0-3: nur 3)
+const CALIB_CORNER_ID = { tl:325, tr:15, br:60, bl:1012 };  // grobe Muster, paarweise >= 8 von 25 Zellen verschieden (vorher IDs 0-3: nur 3)
 
 function idToRows(id){
   let tmp = id; const rows = [];
@@ -2989,6 +2989,7 @@ function buildCompactExport(){
   return {
     stage:{ name:state.name, screenDiagonalInch:state.diagIn, screenDistanceM:state.screenDistM, aspectRatio:state.aspect },
     calibrationMarkers: computeCalibFractions(),
+    calibrationMarkerIds: CALIB_CORNER_ID,
     targets: state.targets.map(t=>({
       id:t.id, type:t.type, distanceM:t.distanceM, lateralM:t.lateralM,
       heightM:t.heightM, rotationDeg:t.rotationDeg, scalePct:t.scalePct
@@ -3040,6 +3041,7 @@ function buildExport(){
   return {
     stage:{ name:state.name, screenDiagonalInch:state.diagIn, screenDistanceM:state.screenDistM, aspectRatio:state.aspect },
     calibrationMarkers: computeCalibFractions(),
+    calibrationMarkerIds: CALIB_CORNER_ID,
     targets: state.targets.map(t=>{
       const def = TARGET_TYPES[t.type];
       const widthCm = def.widthCm*t.scalePct/100, heightCm = def.heightCm*t.scalePct/100;
