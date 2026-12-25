@@ -11581,7 +11581,7 @@ function loop(){
 /* DOTCAL-BEGIN */
 const CAL_GRID_DEFAULT = { cols:5, rows:4, margin:0.07 };
 const CAL_FRAMES_NEEDED = 8;       // so viele gute Bilder werden gemittelt
-const CAL_MIN_FRACTION = 0.75;     // mindestens so viele Gitterpunkte müssen erkannt sein
+const CAL_MIN_FRACTION = 0.6;      // mindestens so viele Gitterpunkte müssen erkannt sein
 function calGridPoints(g){
   g = g || CAL_GRID_DEFAULT; const pts = [];
   for(let r=0;r<g.rows;r++) for(let c=0;c<g.cols;c++)
@@ -11609,23 +11609,39 @@ function findDotBlobs(rgba, w, h){
   let c=0, med=0, hi=255;
   for(let v=0;v<256;v++){ c+=hist[v]; if(c>=n*0.5){ med=v; break; } }
   c=0; for(let v=0;v<256;v++){ c+=hist[v]; if(c>=n*0.999){ hi=v; break; } }
-  if(hi-med < 60) return [];                       // kein ausreichend heller Kontrast -> kein Muster im Bild
-  const thr = Math.max(med + 0.5*(hi-med), med+40);
+  if(hi-med < 40) return [];                       // kein ausreichend heller Kontrast -> kein Muster im Bild
+  // Lokaler Kontrast statt fester Schwelle: Punkt = deutlich heller als der Mittelwert seiner Umgebung.
+  // So werden auch dunklere Punkte gefunden (Bildschirm von unten gesehen, Vignette, Blickwinkel-Abdunklung).
+  const R = Math.max(14, Math.round(0.03*w)), w1 = w+1, integ = new Int32Array(w1*(h+1));
+  for(let y=0;y<h;y++){ let row=0; for(let x=0;x<w;x++){ row+=gray[y*w+x]; integ[(y+1)*w1+x+1] = integ[y*w1+x+1] + row; } }
+  const contrast = new Uint8Array(n);
+  for(let y=0;y<h;y++){
+    const ya=Math.max(0,y-R), yb=Math.min(h,y+R+1);
+    for(let x=0;x<w;x++){
+      const xa=Math.max(0,x-R), xb=Math.min(w,x+R+1);
+      const sum = integ[yb*w1+xb]-integ[ya*w1+xb]-integ[yb*w1+xa]+integ[ya*w1+xa];
+      const d = gray[y*w+x] - sum/((xb-xa)*(yb-ya));
+      contrast[y*w+x] = d>0 ? (d>255?255:d) : 0;
+    }
+  }
+  let cmax=0; for(let i=0;i<n;i++) if(contrast[i]>cmax) cmax=contrast[i];
+  if(cmax < 35) return [];
+  const thr = Math.max(22, 0.14*cmax);              // niedrig genug für dunklere Punkte; Form-/Größen-/Gitterprüfung filtert Rauschen
   const minA = Math.max(12, 0.00002*n), maxA = 0.004*n;
   const seen = new Uint8Array(n), blobs = [], stack = new Int32Array(Math.min(n, 200000));
   for(let i0=0;i0<n;i0++){
-    if(seen[i0] || gray[i0] < thr) continue;
+    if(seen[i0] || contrast[i0] < thr) continue;
     let sp=0, area=0, sx=0, sy=0, sw=0, x0=w, x1=0, y0=h, y1=0, over=false;
     stack[sp++]=i0; seen[i0]=1;
     while(sp>0){
       const i = stack[--sp], x = i%w, y = (i-x)/w; area++;
-      const wt = gray[i]-thr+1; sx+=x*wt; sy+=y*wt; sw+=wt;
+      const wt = contrast[i]-thr+1; sx+=x*wt; sy+=y*wt; sw+=wt;
       if(x<x0)x0=x; if(x>x1)x1=x; if(y<y0)y0=y; if(y>y1)y1=y;
       if(area>maxA) over=true;
-      if(x>0   && !seen[i-1] && gray[i-1]>=thr){ seen[i-1]=1; if(sp<stack.length) stack[sp++]=i-1; }
-      if(x<w-1 && !seen[i+1] && gray[i+1]>=thr){ seen[i+1]=1; if(sp<stack.length) stack[sp++]=i+1; }
-      if(y>0   && !seen[i-w] && gray[i-w]>=thr){ seen[i-w]=1; if(sp<stack.length) stack[sp++]=i-w; }
-      if(y<h-1 && !seen[i+w] && gray[i+w]>=thr){ seen[i+w]=1; if(sp<stack.length) stack[sp++]=i+w; }
+      if(x>0   && !seen[i-1] && contrast[i-1]>=thr){ seen[i-1]=1; if(sp<stack.length) stack[sp++]=i-1; }
+      if(x<w-1 && !seen[i+1] && contrast[i+1]>=thr){ seen[i+1]=1; if(sp<stack.length) stack[sp++]=i+1; }
+      if(y>0   && !seen[i-w] && contrast[i-w]>=thr){ seen[i-w]=1; if(sp<stack.length) stack[sp++]=i-w; }
+      if(y<h-1 && !seen[i+w] && contrast[i+w]>=thr){ seen[i+w]=1; if(sp<stack.length) stack[sp++]=i+w; }
     }
     if(over || area<minA) continue;
     const bw=x1-x0+1, bh=y1-y0+1;
@@ -11712,8 +11728,9 @@ function matchDotGrid(blobs, g, W){
   let set = blobs.slice(), best = null;
   for(let round=0; round<7 && set.length>=8; round++){
     const r = _tryGridFit(set, gridPts, g, W);
-    if(r && (!best || r.pairs.length>best.pairs.length)) best = r;
-    if(best && best.pairs.length >= Math.min(gridPts.length, set.length)) break;
+    r && (r.covered = gridCovered(r.pairs, g));
+    if(r && (!best || (r.covered && !best.covered) || (r.covered===best.covered && r.pairs.length>best.pairs.length))) best = r;
+    if(best && best.covered && best.pairs.length >= Math.min(gridPts.length, set.length)) break;
     const cx = set.reduce((a,b)=>a+b.x,0)/set.length, cy = set.reduce((a,b)=>a+b.y,0)/set.length;
     const sum = b=>b.x+b.y, dif = b=>b.x-b.y, pick=(f,s)=>set.reduce((a,b)=> s*f(b) > s*f(a) ? b : a);
     const corners = [pick(sum,-1), pick(dif,1), pick(sum,1), pick(dif,-1)];
@@ -11729,7 +11746,16 @@ function matchDotGrid(blobs, g, W){
     m = m2; H = lsqHomography(m.pairs.map(p=>gridPts[p.idx]), m.pairs.map(p=>[p.x,p.y]), W);
   }
   let se=0; m.pairs.forEach(p=>{ const q=applyHomography(H,gridPts[p.idx][0],gridPts[p.idx][1]); se+=(q[0]-p.x)**2+(q[1]-p.y)**2; });
-  return { pairs:m.pairs, H, rms:Math.sqrt(se/m.pairs.length), spacing:m.spacing };
+  const res = { pairs:m.pairs, H, rms:Math.sqrt(se/m.pairs.length), spacing:m.spacing };
+  res.covered = gridCovered(res.pairs, g);
+  return res;
+}
+
+// Eine um eine Reihe/Spalte verschobene Zuordnung hätte eine leere Randreihe: jede Reihe und Spalte braucht >= 2 Treffer.
+function gridCovered(pairs, g){
+  const rows = new Array(g.rows).fill(0), cols = new Array(g.cols).fill(0);
+  pairs.forEach(p=>{ rows[Math.floor(p.idx/g.cols)]++; cols[p.idx%g.cols]++; });
+  return rows.every(v=>v>=2) && cols.every(v=>v>=2);
 }
 /* DOTCAL-END */
 
@@ -11742,7 +11768,7 @@ function tryCalibrate(){
   const g = (stageData && stageData.calibrationGrid) || CAL_GRID_DEFAULT;
   const gridPts = calGridPoints(g);
   const blobs = findDotBlobs(img.data, w, h);
-  const fit = blobs.length>=Math.ceil(gridPts.length*CAL_MIN_FRACTION) ? matchDotGrid(blobs, g, w) : null;
+  const fit = (blobs.length>=Math.ceil(gridPts.length*CAL_MIN_FRACTION) && blobs.length<=3*gridPts.length) ? matchDotGrid(blobs, g, w) : null;
   const need = Math.ceil(gridPts.length*CAL_MIN_FRACTION);
   const box = document.getElementById('calibBox');
 
@@ -11750,7 +11776,8 @@ function tryCalibrate(){
   octx.lineWidth = 2; octx.strokeStyle = 'rgba(255,255,255,.8)';
   blobs.forEach(b=>{ octx.beginPath(); octx.arc(b.x,b.y,9,0,2*Math.PI); octx.stroke(); });
 
-  if(!fit || fit.pairs.length<need || fit.rms > 0.15*fit.spacing){
+  // Ein echtes Punktmuster erklärt fast alle gefundenen Flecken; bei Stage-Bild, Muster/Texturen u.ä. bleiben viele übrig
+  if(!fit || !fit.covered || fit.pairs.length<need || fit.pairs.length<0.7*blobs.length || fit.rms > 0.15*fit.spacing){
     calAccum.bad++;
     if(calAccum.bad>25) resetCalAccum();
     box.innerHTML = blobs.length===0
