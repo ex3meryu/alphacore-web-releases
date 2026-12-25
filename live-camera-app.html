@@ -118,11 +118,11 @@
         <button class="action" onclick="startQRScan()">QR-Code scannen (Kamera muss laufen)</button>
         <div class="hint">Stage-Builder → "QR-Code anzeigen" auf einem zweiten Bildschirm öffnen, dann hier scannen.</div>
       </div>
-      <div class="hint" id="stageHint">Wird nur für die Kalibriermarker-Position gebraucht — Zonen-Auswertung läuft jetzt im Scoreboard.</div>
+      <div class="hint" id="stageHint">Zonen-Auswertung läuft im Scoreboard — die Stage wird hier nur für die Kalibrier-Parameter gebraucht.</div>
 
       <h2>3. Kalibrierung</h2>
       <button class="ghost" onclick="recalibrate()">Neu kalibrieren</button>
-      <div class="hint">Alle 4 ArUco-Marker (ID 0-3) müssen im Bild sichtbar sein — Stage-Präsentation (mit eingebauten Markern) oder screen-calibration.html-Muster anzeigen.</div>
+      <div class="hint">Im Stage-Builder (Präsentation) die Taste <b>K</b> drücken: Es erscheint ein Gitter weißer Punkte. Die Kamera muss die ganze Projektion sehen. Nach „✓ OK“ erneut <b>K</b> drücken, um zur Stage zurückzukehren.</div>
 
       <h2>4. Laser-Erkennung</h2>
       <div class="toggle-group">
@@ -11545,7 +11545,7 @@ function stopCamera(){
   overlay.style.display='none';
   document.getElementById('hud').style.display='none';
 }
-function recalibrate(){ calibrated=false; H_screenToImage=null; H_imageToScreen=null; laserDet.reset(); lastLaserPresent=false; markerMem={}; calibPts=null; }
+function recalibrate(){ calibrated=false; H_screenToImage=null; H_imageToScreen=null; laserDet.reset(); lastLaserPresent=false; resetCalAccum(); }
 
 /* ---------------- Verarbeitungs-Loop ---------------- */
 function loop(){
@@ -11572,76 +11572,229 @@ function loop(){
   setTimeout(()=>requestAnimationFrame(loop), delay);
 }
 
-/* ---------------- Kalibrierung (ArUco, pro Frame versucht) ---------------- */
-// Eigener Wrapper um AR.Detector.detect(): die Original-Methode verwirft Marker-Kandidaten,
-// deren Kontur-Punktezahl unter 20% der Bildbreite liegt - das ist auf große, bildfüllende
-// Marker ausgelegt. Unsere Eckmarker sind im Kamerabild oft klein (Bildschirm füllt nicht
-// den ganzen Rahmen aus), daher hier deutlich entschärft.
-AR.Detector.prototype.detectRelaxed = function(image, minSizeFrac, minLength){
-  minSizeFrac = minSizeFrac || 0.03;
-  minLength = minLength || 5;
-  CV.grayscale(image, this.grey);
-  CV.adaptiveThreshold(this.grey, this.thres, 2, 7);
-  this.contours = CV.findContours(this.thres, this.binary);
-  this.candidates = this.findCandidates(this.contours, image.width*minSizeFrac, 0.05, minLength);
-  this.candidates = this.clockwiseCorners(this.candidates);
-  this.candidates = this.notTooNear(this.candidates, 10);
-  return this.findMarkers(this.grey, this.candidates, 49);
-};
+/* ---------------- Kalibrierung mit weißem Punktgitter (statt ArUco) ----------------
+   Der Stage-Builder zeigt auf Knopfdruck (Taste K) ein Gitter weißer Punkte auf schwarzem Grund.
+   Hier werden die Punkte gefunden, dem Gitter zugeordnet und aus allen Punkten (Ausgleichsrechnung,
+   über mehrere Bilder gemittelt) die Zuordnung Stage <-> Kamerabild berechnet. Funktioniert auch bei
+   schrägem Blickwinkel, weil nur Helligkeit und Lage der Punkte gebraucht werden, kein Muster-Decoding.
+------------------------------------------------------------------------------------- */
+/* DOTCAL-BEGIN */
+const CAL_GRID_DEFAULT = { cols:5, rows:4, margin:0.07 };
+const CAL_FRAMES_NEEDED = 8;       // so viele gute Bilder werden gemittelt
+const CAL_MIN_FRACTION = 0.75;     // mindestens so viele Gitterpunkte müssen erkannt sein
+function calGridPoints(g){
+  g = g || CAL_GRID_DEFAULT; const pts = [];
+  for(let r=0;r<g.rows;r++) for(let c=0;c<g.cols;c++)
+    pts.push([ g.margin + c*(1-2*g.margin)/(g.cols-1), g.margin + r*(1-2*g.margin)/(g.rows-1) ]);
+  return pts;
+}
 
-let idToKey = {325:'tl', 15:'tr', 60:'br', 1012:'bl'};  // wird durch calibrationMarkerIds der geladenen Stage überschrieben
-// Marker werden nicht in jedem Einzelbild alle 4 erkannt (Flimmern, Unschärfe). Deshalb merkt sich die
-// Kalibrierung jede Ecke für MARKER_MEM_MS und kalibriert, sobald alle 4 innerhalb dieser Zeit gesehen wurden.
-const MARKER_MEM_MS = 2500;
-let markerMem = {}, calibPts = null, lastVerifyAt = 0, verifyCanvas = null;
-function tryCalibrate(){
-  const imageData = pctx.getImageData(0,0,procCanvas.width, procCanvas.height);
-  const markers = detector.detectRelaxed(imageData, 0.025, 6);
-  const found = { tl:null, tr:null, br:null, bl:null };
-  const nowMs = performance.now();
-  markers.forEach(m=>{
-    const key = idToKey[m.id];
-    let sx=0, sy=0; m.corners.forEach(p=>{sx+=p.x; sy+=p.y;});
-    if(!key){
-      // Diagnose: fremde/falsch gelesene ID rot markieren und die gelesene Nummer anzeigen
-      octx.strokeStyle = '#ff3030'; octx.lineWidth=2; octx.beginPath();
-      m.corners.forEach((p,i)=> i===0?octx.moveTo(p.x,p.y):octx.lineTo(p.x,p.y));
-      octx.closePath(); octx.stroke();
-      octx.fillStyle = '#ff3030'; octx.font = 'bold 18px sans-serif';
-      octx.fillText('ID '+m.id+' ?', sx/4-20, sy/4);
-      return;
-    }
-    markerMem[key] = { x:sx/4, y:sy/4, t:nowMs };
-    octx.fillStyle = '#e8873a'; octx.font = 'bold 16px sans-serif';
-    octx.fillText(key.toUpperCase(), sx/4-10, sy/4+5);
-    // visuelles Feedback
-    octx.strokeStyle = '#e8873a'; octx.lineWidth=2;
-    octx.beginPath();
-    m.corners.forEach((p,i)=> i===0?octx.moveTo(p.x,p.y):octx.lineTo(p.x,p.y));
-    octx.closePath(); octx.stroke();
-  });
-  Object.keys(found).forEach(k=>{
-    const mm = markerMem[k];
-    if(mm && nowMs-mm.t <= MARKER_MEM_MS) found[k] = { x:mm.x, y:mm.y };
-    else { delete markerMem[k]; }
-  });
-  const foundCount = Object.values(found).filter(Boolean).length;
-  document.getElementById('calibBox').innerHTML = `Kalibrierung: <b>${foundCount}/4 Marker</b>`;
-
-  if(foundCount===4){
-    calibPts = { tl:found.tl, tr:found.tr, br:found.br, bl:found.bl };
-    // Falls eine Stage geladen ist, kennen wir die EXAKTE Bildschirm-Position der Marker
-    // (aus computeCalibFractions() im Stage-Builder). Ohne Stage: Fallback auf (0,0)-(1,1),
-    // z.B. beim Testen mit dem eigenständigen screen-calibration.html-Muster.
-    const cm = (stageData && stageData.calibrationMarkers) || { tl:[0,0], tr:[1,0], br:[1,1], bl:[0,1] };
-    const srcPts = [cm.tl, cm.tr, cm.br, cm.bl];
-    const dstPts = [ [found.tl.x,found.tl.y], [found.tr.x,found.tr.y], [found.br.x,found.br.y], [found.bl.x,found.bl.y] ];
-    H_screenToImage = computeHomographyFromPoints(srcPts, dstPts);
-    H_imageToScreen = invert3x3(H_screenToImage);
-    calibFrameW = procCanvas.width;   // in dieser Auflösung wurden die Marker gefunden
-    calibrated = true;
-    document.getElementById('calibBox').innerHTML = 'Kalibrierung: <b style="color:var(--safe)">✓ OK</b>';
+// Ausgleichs-Homographie (Normalengleichungen), Bildkoordinaten werden zur Stabilität durch s geteilt
+function lsqHomography(src, dst, s){
+  const AtA = Array.from({length:8}, ()=>new Array(8).fill(0)), Atb = new Array(8).fill(0);
+  function add(row, b){ for(let i=0;i<8;i++){ Atb[i]+=row[i]*b; for(let j=0;j<8;j++) AtA[i][j]+=row[i]*row[j]; } }
+  for(let k=0;k<src.length;k++){
+    const [x,y]=src[k], u=dst[k][0]/s, v=dst[k][1]/s;
+    add([x,y,1,0,0,0,-x*u,-y*u], u);
+    add([0,0,0,x,y,1,-x*v,-y*v], v);
   }
+  const h = solveLinearSystem(AtA, Atb);
+  return [h[0]*s,h[1]*s,h[2]*s, h[3]*s,h[4]*s,h[5]*s, h[6],h[7],1];
+}
+
+// Helle, runde Flecken finden. rgba = ImageData.data (w*h*4)
+function findDotBlobs(rgba, w, h){
+  const n = w*h, gray = new Uint8Array(n), hist = new Uint32Array(256);
+  for(let i=0,p=0;i<n;i++,p+=4){ const v = (rgba[p]*77 + rgba[p+1]*150 + rgba[p+2]*29)>>8; gray[i]=v; hist[v]++; }
+  let c=0, med=0, hi=255;
+  for(let v=0;v<256;v++){ c+=hist[v]; if(c>=n*0.5){ med=v; break; } }
+  c=0; for(let v=0;v<256;v++){ c+=hist[v]; if(c>=n*0.999){ hi=v; break; } }
+  if(hi-med < 60) return [];                       // kein ausreichend heller Kontrast -> kein Muster im Bild
+  const thr = Math.max(med + 0.5*(hi-med), med+40);
+  const minA = Math.max(12, 0.00002*n), maxA = 0.004*n;
+  const seen = new Uint8Array(n), blobs = [], stack = new Int32Array(Math.min(n, 200000));
+  for(let i0=0;i0<n;i0++){
+    if(seen[i0] || gray[i0] < thr) continue;
+    let sp=0, area=0, sx=0, sy=0, sw=0, x0=w, x1=0, y0=h, y1=0, over=false;
+    stack[sp++]=i0; seen[i0]=1;
+    while(sp>0){
+      const i = stack[--sp], x = i%w, y = (i-x)/w; area++;
+      const wt = gray[i]-thr+1; sx+=x*wt; sy+=y*wt; sw+=wt;
+      if(x<x0)x0=x; if(x>x1)x1=x; if(y<y0)y0=y; if(y>y1)y1=y;
+      if(area>maxA) over=true;
+      if(x>0   && !seen[i-1] && gray[i-1]>=thr){ seen[i-1]=1; if(sp<stack.length) stack[sp++]=i-1; }
+      if(x<w-1 && !seen[i+1] && gray[i+1]>=thr){ seen[i+1]=1; if(sp<stack.length) stack[sp++]=i+1; }
+      if(y>0   && !seen[i-w] && gray[i-w]>=thr){ seen[i-w]=1; if(sp<stack.length) stack[sp++]=i-w; }
+      if(y<h-1 && !seen[i+w] && gray[i+w]>=thr){ seen[i+w]=1; if(sp<stack.length) stack[sp++]=i+w; }
+    }
+    if(over || area<minA) continue;
+    const bw=x1-x0+1, bh=y1-y0+1;
+    if(area/(bw*bh) < 0.5) continue;                       // Kreis ~0.78
+    if(Math.max(bw,bh)/Math.min(bw,bh) > 2.2) continue;    // schräge Sicht erlaubt etwas Verzerrung
+    blobs.push({ x:sx/sw, y:sy/sw, area });
+  }
+  return filterDotBlobs(blobs);
+}
+
+// Störflecken entfernen: Größe muss grob zum Median passen (Perspektive erlaubt Faktor ~5),
+// außerdem muss jeder Punkt Nachbarn in Gitterabstand haben (einzelne Reflexe weit draußen fliegen raus).
+function filterDotBlobs(blobs){
+  if(blobs.length<6) return blobs;
+  const a = blobs.map(b=>b.area).sort((p,q)=>p-q), m = a[a.length>>1];
+  let out = blobs.filter(b=>b.area>=0.2*m && b.area<=5*m);
+  if(out.length<6) return out;
+  const nn = out.map((b,i)=>{ let d=Infinity; out.forEach((c,j)=>{ if(i!==j) d=Math.min(d,Math.hypot(b.x-c.x,b.y-c.y)); }); return d; });
+  const sorted = nn.slice().sort((p,q)=>p-q), medNN = sorted[sorted.length>>1];
+  return out.filter((b,i)=> nn[i] <= 2.2*medNN);
+}
+
+function _matchFromHomography(H, gridPts, blobs, tolFrac){
+  const pred = gridPts.map(p=>applyHomography(H,p[0],p[1]));
+  if(pred.some(p=>!isFinite(p[0])||!isFinite(p[1]))) return null;
+  // lokaler Gitterabstand je Punkt = Abstand zum nächsten anderen Gitterpunkt (Perspektive: nah/fern verschieden)
+  const loc = pred.map((p,i)=>{ let d=Infinity; pred.forEach((q,j)=>{ if(i!==j) d=Math.min(d,Math.hypot(p[0]-q[0],p[1]-q[1])); }); return d; });
+  const spacing = Math.min.apply(null, loc);
+  if(!isFinite(spacing) || spacing<4) return null;
+  const used = new Uint8Array(blobs.length), pairs = [];
+  for(let gi=0; gi<pred.length; gi++){
+    let best=-1, bd=tolFrac*loc[gi];
+    for(let bi=0;bi<blobs.length;bi++){
+      if(used[bi]) continue;
+      const d = Math.hypot(blobs[bi].x-pred[gi][0], blobs[bi].y-pred[gi][1]);
+      if(d<bd){ bd=d; best=bi; }
+    }
+    if(best>=0){ used[best]=1; pairs.push({ idx:gi, x:blobs[best].x, y:blobs[best].y }); }
+  }
+  return { pairs, spacing };
+}
+let _matchCols = 5;
+
+function _tryGridFit(blobs, gridPts, g, W){
+  if(blobs.length<4) return null;
+  _matchCols = g.cols;
+  const sum = b=>b.x+b.y, dif = b=>b.x-b.y;
+  const pick = (f,sign)=>blobs.reduce((a,b)=> sign*f(b) > sign*f(a) ? b : a);
+  const corners = [pick(sum,-1), pick(dif,1), pick(sum,1), pick(dif,-1)];   // TL, TR, BR, BL (Kamera aufrecht)
+  if(new Set(corners).size<4) return null;
+  const C=g.cols, R=g.rows;
+  // Ist die Eck-Zelle des Gitters verdeckt, ist der äußerste Fleck evtl. ein Nachbar: Ecke selbst + 3 innere Nachbarn probieren
+  const cand = [ [0,1,C,C+1], [C-1,C-2,2*C-1,2*C-2], [R*C-1,R*C-2,(R-1)*C-1,(R-1)*C-2], [(R-1)*C,(R-1)*C+1,(R-2)*C,(R-2)*C+1] ];
+  let bestM=null, bestH=null;
+  for(let a=0;a<4;a++)for(let b=0;b<4;b++)for(let c=0;c<4;c++)for(let d=0;d<4;d++){
+    const gi=[cand[0][a],cand[1][b],cand[2][c],cand[3][d]];
+    if(new Set(gi).size<4) continue;
+    const H0 = computeHomographyFromPoints(gi.map(i=>gridPts[i]), corners.map(q=>[q.x,q.y]));
+    if(H0.some(v=>!isFinite(v))) continue;
+    const m0 = _matchFromHomography(H0, gridPts, blobs, 0.40);
+    if(m0 && (!bestM || m0.pairs.length>bestM.pairs.length)){ bestM=m0; bestH=H0; }
+    if(bestM && bestM.pairs.length>=gridPts.length) break;
+  }
+  let m = bestM, H = bestH;
+  for(let it=0; it<8 && m && m.pairs.length>=8; it++){          // bis sich die Zuordnung nicht mehr vergrößert
+    H = lsqHomography(m.pairs.map(p=>gridPts[p.idx]), m.pairs.map(p=>[p.x,p.y]), W);
+    const m2 = _matchFromHomography(H, gridPts, blobs, 0.30);
+    if(!m2) break;
+    const grew = m2.pairs.length > m.pairs.length;
+    m = m2;
+    if(!grew && it>=1) break;
+  }
+  if(!m || m.pairs.length<8) return null;
+  H = lsqHomography(m.pairs.map(p=>gridPts[p.idx]), m.pairs.map(p=>[p.x,p.y]), W);
+  let se=0; m.pairs.forEach(p=>{ const q=applyHomography(H,gridPts[p.idx][0],gridPts[p.idx][1]); se+=(q[0]-p.x)**2+(q[1]-p.y)**2; });
+  return { pairs:m.pairs, H, rms:Math.sqrt(se/m.pairs.length), spacing:m.spacing };
+}
+
+// Ordnet Flecken dem Gitter zu. Liegen Störflecken (Reflexe) am Rand, werden sie runde für runde als Eck-Kandidaten
+// verworfen (der vom Schwerpunkt am weitesten entfernte Eck-Fleck zuerst); am Ende wird mit allen Flecken nachgewachsen.
+function matchDotGrid(blobs, g, W){
+  g = g || CAL_GRID_DEFAULT;
+  const gridPts = calGridPoints(g);
+  let set = blobs.slice(), best = null;
+  for(let round=0; round<7 && set.length>=8; round++){
+    const r = _tryGridFit(set, gridPts, g, W);
+    if(r && (!best || r.pairs.length>best.pairs.length)) best = r;
+    if(best && best.pairs.length >= Math.min(gridPts.length, set.length)) break;
+    const cx = set.reduce((a,b)=>a+b.x,0)/set.length, cy = set.reduce((a,b)=>a+b.y,0)/set.length;
+    const sum = b=>b.x+b.y, dif = b=>b.x-b.y, pick=(f,s)=>set.reduce((a,b)=> s*f(b) > s*f(a) ? b : a);
+    const corners = [pick(sum,-1), pick(dif,1), pick(sum,1), pick(dif,-1)];
+    const victim = corners.reduce((a,b)=> Math.hypot(b.x-cx,b.y-cy) > Math.hypot(a.x-cx,a.y-cy) ? b : a);
+    set = set.filter(b=>b!==victim);
+  }
+  if(!best) return null;
+  _matchCols = g.cols;                                  // mit allen Flecken nachwachsen (verworfene echte Punkte zurückholen)
+  let H = best.H, m = best;
+  for(let it=0; it<4; it++){
+    const m2 = _matchFromHomography(H, gridPts, blobs, 0.30);
+    if(!m2 || m2.pairs.length < m.pairs.length) break;
+    m = m2; H = lsqHomography(m.pairs.map(p=>gridPts[p.idx]), m.pairs.map(p=>[p.x,p.y]), W);
+  }
+  let se=0; m.pairs.forEach(p=>{ const q=applyHomography(H,gridPts[p.idx][0],gridPts[p.idx][1]); se+=(q[0]-p.x)**2+(q[1]-p.y)**2; });
+  return { pairs:m.pairs, H, rms:Math.sqrt(se/m.pairs.length), spacing:m.spacing };
+}
+/* DOTCAL-END */
+
+let calAccum = { frames:0, obs:[], bad:0 };
+function resetCalAccum(){ calAccum = { frames:0, obs:[], bad:0 }; }
+
+function tryCalibrate(){
+  const w = procCanvas.width, h = procCanvas.height;
+  const img = pctx.getImageData(0,0,w,h);
+  const g = (stageData && stageData.calibrationGrid) || CAL_GRID_DEFAULT;
+  const gridPts = calGridPoints(g);
+  const blobs = findDotBlobs(img.data, w, h);
+  const fit = blobs.length>=Math.ceil(gridPts.length*CAL_MIN_FRACTION) ? matchDotGrid(blobs, g, w) : null;
+  const need = Math.ceil(gridPts.length*CAL_MIN_FRACTION);
+  const box = document.getElementById('calibBox');
+
+  // Rückmeldung im Kamerabild: gefundene Flecken weiß, zugeordnete Gitterpunkte grün
+  octx.lineWidth = 2; octx.strokeStyle = 'rgba(255,255,255,.8)';
+  blobs.forEach(b=>{ octx.beginPath(); octx.arc(b.x,b.y,9,0,2*Math.PI); octx.stroke(); });
+
+  if(!fit || fit.pairs.length<need || fit.rms > 0.15*fit.spacing){
+    calAccum.bad++;
+    if(calAccum.bad>25) resetCalAccum();
+    box.innerHTML = blobs.length===0
+      ? 'Kalibrierung: <b>kein Punktmuster im Bild</b> — im Stage-Builder Taste <b>K</b> drücken'
+      : `Kalibrierung: <b>${fit?fit.pairs.length:0}/${gridPts.length} Punkte</b> erkannt (min. ${need}) — Kamera auf die ganze Projektion richten`;
+    return;
+  }
+  calAccum.bad = 0;
+  octx.strokeStyle = '#6fcf7b';
+  fit.pairs.forEach(p=>{ octx.beginPath(); octx.arc(p.x,p.y,14,0,2*Math.PI); octx.stroke(); });
+  fit.pairs.forEach(p=>{ (calAccum.obs[p.idx] = calAccum.obs[p.idx] || []).push([p.x,p.y]); });
+  calAccum.frames++;
+  box.innerHTML = `Kalibrierung: <b>${fit.pairs.length}/${gridPts.length} Punkte</b> · Bild ${calAccum.frames}/${CAL_FRAMES_NEEDED} (Kamera ruhig halten)`;
+  if(calAccum.frames < CAL_FRAMES_NEEDED) return;
+
+  // Median je Gitterpunkt über alle guten Bilder, dann Ausgleichsrechnung über alle Punkte
+  const med = a=>{ const s=a.slice().sort((p,q)=>p-q); return s[s.length>>1]; };
+  const src=[], dst=[];
+  const spreads = [];
+  calAccum.obs.forEach((o,idx)=>{ if(o && o.length>=4){
+    const xs=o.map(p=>p[0]), ys=o.map(p=>p[1]);
+    spreads.push(Math.max(Math.max.apply(null,xs)-Math.min.apply(null,xs), Math.max.apply(null,ys)-Math.min.apply(null,ys)));
+    src.push(gridPts[idx]); dst.push([med(xs), med(ys)]);
+  } });
+  if(src.length < need){ resetCalAccum(); return; }
+  if(med(spreads) > 3*w/1280){   // Punkte wandern von Bild zu Bild -> Kamera wird bewegt, Mittelwert wäre falsch
+    resetCalAccum();
+    box.innerHTML = 'Kalibrierung: <b>Kamera bewegt sich</b> — bitte ruhig halten (Stativ / Ablage), dann startet die Messung neu…';
+    return;
+  }
+  const H = lsqHomography(src, dst, w);
+  let se=0; src.forEach((p,i)=>{ const q=applyHomography(H,p[0],p[1]); se+=(q[0]-dst[i][0])**2+(q[1]-dst[i][1])**2; });
+  const rms = Math.sqrt(se/src.length);
+  if(rms > 3*w/1280){            // Kamera wurde während der Messung bewegt oder Zuordnung unsauber -> nochmal
+    resetCalAccum();
+    box.innerHTML = `Kalibrierung: <b>zu ungenau (${rms.toFixed(1)} px)</b> — Kamera ruhig halten, neuer Versuch läuft…`;
+    return;
+  }
+  H_screenToImage = H;
+  H_imageToScreen = invert3x3(H);
+  calibFrameW = w;
+  calibrated = true;
+  resetCalAccum();
+  box.innerHTML = `Kalibrierung: <b style="color:var(--safe)">✓ OK</b> (${src.length} Punkte, Fehler ${rms.toFixed(1)} px) — im Stage-Builder <b>K</b> drücken, um zur Stage zurückzukehren`;
 }
 
 /* ---------------- Homographie-Helfer (identisch zum Kalibrierungs-Tool, verifiziert) ---------------- */
@@ -11791,29 +11944,6 @@ function inScreenRegion(px, py){
   return sx>=-0.03 && sx<=1.03 && sy>=-0.03 && sy<=1.03;
 }
 
-// Prüft bei "Bild unruhig", ob die Kamera wirklich bewegt wurde: Marker im Kalibrier-Format neu suchen und
-// mit den gespeicherten Positionen vergleichen. Nicht sichtbare Marker zählen NICHT als Bewegung.
-function verifyCalibration(){
-  if(!calibPts) return 'ok';
-  const now = performance.now();
-  if(now-lastVerifyAt < 500) return 'ok';
-  lastVerifyAt = now;
-  const W = calibFrameW, Hh = Math.round(video.videoHeight * W / video.videoWidth);
-  if(!verifyCanvas) verifyCanvas = document.createElement('canvas');
-  verifyCanvas.width = W; verifyCanvas.height = Hh;
-  const vctx = verifyCanvas.getContext('2d', {willReadFrequently:true});
-  vctx.drawImage(video, 0, 0, W, Hh);
-  const ms = detector.detectRelaxed(vctx.getImageData(0,0,W,Hh), 0.025, 6);
-  const tol = W*0.015;
-  let moved = 0;
-  ms.forEach(m=>{
-    const k = idToKey[m.id]; if(!k || !calibPts[k]) return;
-    let sx=0, sy=0; m.corners.forEach(p=>{sx+=p.x; sy+=p.y;});
-    if(Math.hypot(sx/4-calibPts[k].x, sy/4-calibPts[k].y) > tol) moved++;
-  });
-  return moved>0 ? 'moved' : 'ok';
-}
-
 function runLaserFrame(){
   const w=procCanvas.width, h=procCanvas.height;
   const data = pctx.getImageData(0,0,w,h).data;
@@ -11836,14 +11966,10 @@ function runLaserFrame(){
   }
 
   if(res.state==='unrest'){
-    // Bild hat sich stark verändert (Belichtung, Flimmern, Bildinhalt - oder Kamera wurde bewegt).
-    // Nur bei einer echten Verschiebung der Marker wird neu kalibriert, sonst bleibt die Kalibrierung gültig.
+    // Bild hat sich stark verändert (z.B. Wechsel zwischen Kalibriermuster und Stage, Belichtung, Flimmern).
+    // Die Kalibrierung bleibt gültig, nur der Hintergrund wird neu gelernt. Bei bewegter Kamera: "Neu kalibrieren".
     lastLaserPresent = false;
     laserBox.innerHTML = 'Laser: <b>Bild unruhig…</b>';
-    if(verifyCalibration()==='moved'){
-      recalibrate();
-      document.getElementById('calibBox').innerHTML = 'Kalibrierung: <b>neu (Kamera wurde bewegt)</b>';
-    }
     return;
   }
   if(res.state==='learning'){
@@ -11884,18 +12010,7 @@ document.getElementById('fileStage').addEventListener('change', e=>{
 
 function applyStageData(parsed){
   stageData = parsed;
-  if(parsed.calibrationMarkerIds){   // Marker-IDs kommen aus der Stage -> Stage-Builder und Kamera-App können nicht mehr auseinanderlaufen
-    const m = {}; Object.keys(parsed.calibrationMarkerIds).forEach(k=>{ m[parsed.calibrationMarkerIds[k]] = k; });
-    idToKey = m;
-  }
-  const diagCm = stageData.stage.screenDiagonalInch * 2.54;
-  const aspect = stageData.stage.aspectRatio;
-  screenHcm = diagCm / Math.sqrt(aspect*aspect+1);
-  screenWcm = screenHcm * aspect;
-  document.getElementById('dropStage').classList.add('loaded');
-  document.getElementById('dropStage').innerHTML = `✓ ${stageData.stage.name} (${stageData.targets.length} Targets)`;
-  document.getElementById('stageHint').textContent = `✓ ${stageData.stage.name} geladen (${stageData.targets.length} Targets) — Treffer werden Zonen zugeordnet.`;
-  recalibrate(); // Marker-Referenzpunkte können sich mit der Stage geändert haben
+  // Kalibrierung bleibt beim Stage-Wechsel erhalten (das Punktgitter hängt nicht von der Stage ab)
 }
 
 function setLoadMode(mode){
